@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body {
+      margin: 0;
+      padding: 8px 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+      color: #212529;
+    }
+    .btn {
+      display: inline-block;
+      padding: 4px 10px;
+      background-color: #28a745;
+      color: white;
+      text-decoration: none;
+      border-radius: 4px;
+      line-height: 1.4;
+      cursor: pointer;
+      border: none;
+      font-size: 13px;
+    }
+    .btn:disabled {
+      background-color: #6c757d;
+      cursor: not-allowed;
+    }
+    .status {
+      font-style: italic;
+      color: #6c757d;
+      margin-left: 6px;
+    }
+  </style>
+</head>
+<body>
+  <button id="createBtn" class="btn" disabled>新增收据（直接创建）</button>
+  <span id="status" class="status">准备就绪</span>
+
+  <script>
+    // ==============================
+    // 【必改】替换为您的银行/现金账户 GUID
+    // ==============================
+    const RECEIVED_IN_ACCOUNT_ID = 'your-bank-account-guid-here';
+
+    // ==============================
+    // 【可选】若科目名报错，填入应收账款控制科目 GUID
+    // ==============================
+    const ACCOUNTS_RECEIVABLE_ID = null; // 例: 'ar-guid-123'
+
+    function getTodayISO() {
+      const d = new Date();
+      return d.toISOString().split('T')[0];
+    }
+
+    // === 【关键】等待 manager 注入（最多 5 秒）===
+    async function waitForProvider(timeoutMs = 5000) {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        if (window.manager?.playground?.context) {
+          console.log('[diag] provider detected: playground');
+          return 'playground';
+        }
+        if (window.manager?.context && typeof window.manager.context === 'function') {
+          console.log('[diag] provider detected: context');
+          return 'context';
+        }
+        await new Promise(r => setTimeout(r, 100));
+      }
+      console.error('[diag] FATAL: No manager provider found after', timeoutMs, 'ms');
+      return null;
+    }
+
+    (async () => {
+      const statusEl = document.getElementById('status');
+      try {
+        // === 等待注入 ===
+        const provider = await waitForProvider();
+        if (!provider) {
+          throw new Error(
+            'Playground/context 未注入。\n' +
+            '请确认：\n' +
+            '1. 扩展挂载在【Sales Orders · View】；\n' +
+            '2. 当前在具体销售订单“查看”页；\n' +
+            '3. 使用管理员账号且右下角 Playground 已开启；\n' +
+            '4. 扩展页面允许被 manager.cloud 嵌入（无 X-Frame-Options 拦截）。'
+          );
+        }
+
+        // === 获取上下文 ===
+        let ctx;
+        if (provider === 'playground') {
+          ctx = await manager.playground.context();
+        } else {
+          ctx = await manager.context();
+        }
+
+        const doc = ctx.document || ctx;
+        console.log('[diag] extracted doc:', doc);
+
+        // === 校验是否为销售订单查看页 ===
+        const isSO = (doc?.type === 'SalesOrder') || (doc?.form === 'SalesOrder');
+        if (!isSO) {
+          statusEl.textContent = '仅限销售订单查看页';
+          return;
+        }
+
+        const customerId = doc.customer?.id;
+        const soRef = doc.reference || doc.number || doc.id;
+
+        if (!customerId) {
+          statusEl.textContent = '未获取到客户';
+          return;
+        }
+
+        // === 检查收款账户是否已配置 ===
+        if (RECEIVED_IN_ACCOUNT_ID.startsWith('your-')) {
+          statusEl.textContent = '⚠️ 请先替换银行账户 GUID';
+          return;
+        }
+
+        // === 启用按钮 ===
+        const btn = document.getElementById('createBtn');
+        btn.disabled = false;
+        btn.textContent = '新增收据';
+
+        // === 绑定点击事件 ===
+        btn.addEventListener('click', async () => {
+          const amountStr = prompt('请输入收款金额（用于形成客户信用）：', '100.00');
+          if (amountStr === null) return;
+
+          const amount = parseFloat(amountStr);
+          if (isNaN(amount) || amount <= 0) {
+            alert('请输入有效的正数金额');
+            return;
+          }
+          const finalAmount = Number(amount.toFixed(2));
+
+          btn.disabled = true;
+          btn.textContent = '创建中…';
+          statusEl.textContent = '';
+
+          try {
+            const api = manager.playground?.api;
+            if (!api?.create) {
+              throw new Error('Playground API 不可用，请启用右下角 Playground');
+            }
+
+            const payload = {
+              date: getTodayISO(),
+              received_in: RECEIVED_IN_ACCOUNT_ID,
+              paid_by: { type: 'Customer', id: customerId },
+              reference: soRef ? `SO ${soRef}` : '',
+              description: soRef ? `Advance for SO ${soRef}` : 'Customer advance',
+              lines: [
+                {
+                  account: ACCOUNTS_RECEIVABLE_ID
+                    ? { id: ACCOUNTS_RECEIVABLE_ID }
+                    : { type: 'Control', name: 'Accounts receivable' },
+                  contact: { type: 'Customer', id: customerId },
+                  amount: finalAmount
+                }
+              ]
+            };
+
+            const result = await api.create('Receipts', payload);
+
+            // === 使用 top 跳转，避免 iframe 拦截 ===
+            const url = result?.url ||
+                        (result?.id ? `/receipts/${encodeURIComponent(result.id)}` : '/receipts');
+            window.top.location.href = url;
+
+          } catch (error) {
+            console.error('[diag] 创建失败:', error);
+            statusEl.textContent = `❌ ${error.message || '未知错误'}`;
+            btn.textContent = '重试';
+            btn.disabled = false;
+          }
+        });
+      } catch (error) {
+        console.error('[diag] 初始化失败:', error);
+        statusEl.textContent = '⚠️ 初始化失败';
+        alert(error.message || '扩展初始化失败，请查看 Console 日志。');
+      }
+    })();
+  </script>
+</body>
+</html>
